@@ -1,6 +1,8 @@
 import os
 import time
-from typing import List
+from typing import List, Optional
+import json
+import httpx
 from pydantic import BaseModel
 from .schemas import (
     GoalCreate,
@@ -84,6 +86,66 @@ class MockLLM(BaseLLM):
         return ReflectionResponse(emotions=emotions, summary=summary, recommendation=recommendation)
 
 
+class OllamaLLM(BaseLLM):
+    base_url: str = "http://localhost:11434"
+    model: str = "llama3"
+
+    def _generate_json(self, prompt: str) -> Optional[dict]:
+        try:
+            with httpx.Client(timeout=60) as client:
+                resp = client.post(
+                    f"{self.base_url}/api/generate",
+                    json={"model": self.model, "prompt": prompt, "stream": False},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                text = data.get("response", "").strip()
+                start = text.find("{")
+                end = text.rfind("}")
+                if start != -1 and end != -1:
+                    return json.loads(text[start : end + 1])
+        except Exception:
+            return None
+        return None
+
+    def generate_plan(self, goal: GoalCreate) -> GoalPlan:
+        prompt = (
+            "Gere um plano JSON com campos: milestones, daily_tasks, metrics; "
+            f"titulo: {goal.title}, categoria: {goal.category}, descricao: {goal.description}. "
+            "Responda apenas com JSON."
+        )
+        data = self._generate_json(prompt)
+        if not data:
+            return MockLLM().generate_plan(goal)
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        milestones = [Milestone(**m) for m in data.get("milestones", [])]
+        tasks = [DailyTask(**t) for t in data.get("daily_tasks", [])]
+        metrics = data.get("metrics")
+        return GoalPlan(goal_id="", title=goal.title, category=goal.category, description=goal.description, created_at=now, milestones=milestones, daily_tasks=tasks, metrics=metrics)
+
+    def daily_feedback(self, payload: DailyCheckInput) -> DailyCheckResponse:
+        prompt = (
+            "Analise um check-in e retorne JSON com motivation, adjustments[], overload_alert, suggested_focus[]. "
+            f"energy: {payload.energy}, blockers: {payload.blockers}, notas: {payload.progress_notes}. "
+            "Responda apenas com JSON."
+        )
+        data = self._generate_json(prompt)
+        if not data:
+            return MockLLM().daily_feedback(payload)
+        adjustments = [Adjustment(**a) for a in data.get("adjustments", [])]
+        return DailyCheckResponse(motivation=data.get("motivation", ""), adjustments=adjustments, overload_alert=bool(data.get("overload_alert", False)), suggested_focus=data.get("suggested_focus"))
+
+    def analyze_reflection(self, payload: ReflectionInput) -> ReflectionResponse:
+        prompt = (
+            "Analise o texto e retorne JSON com emotions[{label,score}], summary, recommendation. "
+            f"texto: {payload.text}. Responda apenas com JSON."
+        )
+        data = self._generate_json(prompt)
+        if not data:
+            return MockLLM().analyze_reflection(payload)
+        emotions = [EmotionScore(**e) for e in data.get("emotions", [])]
+        return ReflectionResponse(emotions=emotions, summary=data.get("summary", ""), recommendation=data.get("recommendation", ""))
+
 class LLMClient(BaseModel):
     provider: str = "mock"
     backend: BaseLLM = MockLLM()
@@ -92,7 +154,11 @@ class LLMClient(BaseModel):
         super().__init__(**data)
         provider = os.getenv("LLM_PROVIDER", self.provider)
         self.provider = provider
-        self.backend = MockLLM()
+        if provider == "ollama":
+            model = os.getenv("LLM_MODEL", "llama3")
+            self.backend = OllamaLLM(model=model)
+        else:
+            self.backend = MockLLM()
 
     def plan(self, goal: GoalCreate) -> GoalPlan:
         return self.backend.generate_plan(goal)
